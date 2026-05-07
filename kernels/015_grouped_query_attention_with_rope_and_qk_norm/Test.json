@@ -1,0 +1,10 @@
+{
+  "operator": "015_grouped_query_attention_with_rope_and_qk_norm",
+  "tags": ["normalization", "rope", "L1", "Qwen3-8B"],
+  "cases": [
+    {
+      "note": "placeholder",
+      "dtype": "float16"
+    }
+  ]
+}

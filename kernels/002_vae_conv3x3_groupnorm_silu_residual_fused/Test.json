@@ -1,0 +1,9 @@
+{
+  "operator": "002_vae_conv3x3_groupnorm_silu_residual_fused",
+  "cases": [
+    {
+      "note": "placeholder",
+      "dtype": "float16"
+    }
+  ]
+}

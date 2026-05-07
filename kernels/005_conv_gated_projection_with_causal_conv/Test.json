@@ -1,0 +1,9 @@
+{
+  "operator": "005_conv_gated_projection_with_causal_conv",
+  "cases": [
+    {
+      "note": "placeholder",
+      "dtype": "float16"
+    }
+  ]
+}

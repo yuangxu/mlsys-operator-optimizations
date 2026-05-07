@@ -1,0 +1,33 @@
+{
+  "name": "078_group_norm_fusion_cuda_v2",
+  "definition": "078_group_norm_fusion",
+  "author": "itwaix",
+  "spec": {
+    "languages": [
+      "cuda_cpp"
+    ],
+    "target_hardware": [
+      "B200"
+    ],
+    "entry_point": "kernel.cu::run",
+    "destination_passing_style": false,
+    "dependencies": [],
+    "compile_options": {
+      "cuda_cflags": [
+        "-O3",
+        "--use_fast_math",
+        "-std=c++17",
+        "-arch=sm_100"
+      ],
+      "ld_flags": [
+        "-lcuda"
+      ]
+    }
+  },
+  "sources": [
+    {
+      "path": "kernel.cu",
+      "content": "#include <torch/extension.h>\n#include <cuda_bf16.h>\n#include <cuda_runtime.h>\n\n// GroupNorm NCHW, block per (n, group).\n\n__device__ float block_reduce_sum(float val, float* __restrict__ shared) {\n    constexpr unsigned mask = 0xffffffffu;\n#pragma unroll\n    for (int step = 16; step > 0; step >>= 1) {\n        val += __shfl_down_sync(mask, val, step);\n    }\n    const int lane = threadIdx.x & 31;\n    const int warp_id = threadIdx.x >> 5;\n    if (lane == 0) {\n        shared[warp_id] = val;\n    }\n    __syncthreads();\n    const int num_warps = (blockDim.x + 31) >> 5;\n    if (warp_id == 0 && lane < num_warps) {\n        val = shared[lane];\n    } else if (warp_id == 0) {\n        val = 0.f;\n    }\n    if (warp_id == 0) {\n#pragma unroll\n        for (int step = 16; step > 0; step >>= 1) {\n            val += __shfl_down_sync(mask, val, step);\n        }\n        if (lane == 0) {\n            shared[0] = val;\n        }\n    }\n    __syncthreads();\n    return shared[0];\n}\n\n__global__ void group_norm_fusion_kernel(\n    const __nv_bfloat16* __restrict__ x,\n    const __nv_bfloat16* __restrict__ gamma,\n    const __nv_bfloat16* __restrict__ beta,\n    float eps,\n    __nv_bfloat16* __restrict__ out,\n    const int N,\n    const int C,\n    const int H,\n    const int W,\n    const int num_groups\n) {\n    extern __shared__ float shared_red[];\n\n    const int n = blockIdx.x;\n    const int g = blockIdx.y;\n    const int gc = C / num_groups;\n    const int HW = H * W;\n    const int elements = gc * HW;\n\n    float sum_val = 0.f;\n    for (int i = threadIdx.x; i < elements; i += blockDim.x) {\n        const int c_in_g = i / HW;\n        const int hw_lin = i % HW;\n        const int hh = hw_lin / W;\n        const int ww = hw_lin % W;\n        const int c = g * gc + c_in_g;\n        const int idx =\n            n * (C * H * W) + c * HW + hh * W + ww;\n        sum_val += __bfloat162float(x[idx]);\n    }\n\n    const float total_sum = block_reduce_sum(sum_val, shared_red);\n    const float inv_count = 1.f / static_cast<float>(elements);\n    const float mean = total_sum * inv_count;\n\n    float sum_sq = 0.f;\n    for (int i = threadIdx.x; i < elements; i += blockDim.x) {\n        const int c_in_g = i / HW;\n        const int hw_lin = i % HW;\n        const int hh = hw_lin / W;\n        const int ww = hw_lin % W;\n        const int c = g * gc + c_in_g;\n        const int idx =\n            n * (C * H * W) + c * HW + hh * W + ww;\n        const float v = __bfloat162float(x[idx]) - mean;\n        sum_sq += v * v;\n    }\n\n    const float total_var = block_reduce_sum(sum_sq, shared_red);\n    const float var = total_var * inv_count;\n    const float inv_std = rsqrtf(var + eps);\n\n    for (int i = threadIdx.x; i < elements; i += blockDim.x) {\n        const int c_in_g = i / HW;\n        const int hw_lin = i % HW;\n        const int hh = hw_lin / W;\n        const int ww = hw_lin % W;\n        const int c = g * gc + c_in_g;\n        const int idx =\n            n * (C * H * W) + c * HW + hh * W + ww;\n        const float xv = __bfloat162float(x[idx]);\n        const float gn = (xv - mean) * inv_std;\n        const float gcf = __bfloat162float(gamma[c]);\n        const float bcf = __bfloat162float(beta[c]);\n        const float y = gn * gcf + bcf;\n        out[idx] = __float2bfloat16_rn(y);\n    }\n}\n\nvoid run(\n    torch::Tensor x,\n    torch::Tensor gamma,\n    torch::Tensor beta,\n    int64_t num_groups,\n    float eps,\n    torch::Tensor out\n) {\n    const int64_t N = x.size(0);\n    const int64_t C = x.size(1);\n    const int64_t H = x.size(2);\n    const int64_t W = x.size(3);\n    const int G = static_cast<int>(num_groups);\n\n    const int threads = 256;\n    const size_t shared_bytes = 32 * sizeof(float);\n\n    dim3 grid(static_cast<unsigned>(N), static_cast<unsigned>(G));\n    dim3 block(threads);\n\n    group_norm_fusion_kernel<<<grid, block, shared_bytes>>>(\n        reinterpret_cast<const __nv_bfloat16*>(x.data_ptr<at::BFloat16>()),\n        reinterpret_cast<const __nv_bfloat16*>(gamma.data_ptr<at::BFloat16>()),\n        reinterpret_cast<const __nv_bfloat16*>(beta.data_ptr<at::BFloat16>()),\n        eps,\n        reinterpret_cast<__nv_bfloat16*>(out.data_ptr<at::BFloat16>()),\n        static_cast<int>(N),\n        static_cast<int>(C),\n        static_cast<int>(H),\n        static_cast<int>(W),\n        G);\n}\n\nPYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {\n    m.def(\"run\", &run);\n}\n"
+    }
+  ]
+}

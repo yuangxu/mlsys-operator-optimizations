@@ -1,0 +1,33 @@
+{
+  "name": "012_fused_cos_sin_embedding_generation_cuda",
+  "definition": "012_fused_cos_sin_embedding_generation",
+  "author": "itwaix",
+  "spec": {
+    "languages": [
+      "cuda_cpp"
+    ],
+    "target_hardware": [
+      "B200"
+    ],
+    "entry_point": "kernel.cu::run",
+    "destination_passing_style": false,
+    "dependencies": [],
+    "compile_options": {
+      "cuda_cflags": [
+        "-O3",
+        "--use_fast_math",
+        "-std=c++17",
+        "-arch=sm_100"
+      ],
+      "ld_flags": [
+        "-lcuda"
+      ]
+    }
+  },
+  "sources": [
+    {
+      "path": "kernel.cu",
+      "content": "#include <torch/extension.h>\n#include <cuda.h>\n#include <cuda_runtime.h>\n#include <cuda_bf16.h>\n#include <tuple>\n\n__global__ void fused_cos_sin_kernel(\n    const float* __restrict__ freqs,\n    __nv_bfloat16* __restrict__ cos_out,\n    __nv_bfloat16* __restrict__ sin_out,\n    float attention_scaling,\n    int total_input_elements,\n    int half_head_dim\n) {\n    int tid = blockIdx.x * blockDim.x + threadIdx.x;\n    int stride = blockDim.x * gridDim.x;\n\n    for (int i = tid; i < total_input_elements; i += stride) {\n        int token_idx = i / half_head_dim;\n        int freq_idx = i % half_head_dim;\n        float f = freqs[i];\n        float s, c;\n        sincosf(f, &s, &c);\n        c *= attention_scaling;\n        s *= attention_scaling;\n        __nv_bfloat16 b_c = __float2bfloat16(c);\n        __nv_bfloat16 b_s = __float2bfloat16(s);\n        int out_idx1 = token_idx * (half_head_dim * 2) + freq_idx;\n        int out_idx2 = out_idx1 + half_head_dim;\n        cos_out[out_idx1] = b_c;\n        sin_out[out_idx1] = b_s;\n        \n        cos_out[out_idx2] = b_c;\n        sin_out[out_idx2] = b_s;\n    }\n}\n\nstd::tuple<torch::Tensor, torch::Tensor> run(torch::Tensor freqs, float attention_scaling) {\n    int batch_size = freqs.size(0);\n    int seq_len = freqs.size(1);\n    int half_head_dim = freqs.size(2);\n    int head_dim = half_head_dim * 2;\n    int total_input_elements = batch_size * seq_len * half_head_dim;\n\n    auto options = torch::TensorOptions()\n        .dtype(torch::kBFloat16)\n        .device(freqs.device());\n    \n    torch::Tensor cos_out = torch::empty({batch_size, seq_len, head_dim}, options);\n    torch::Tensor sin_out = torch::empty({batch_size, seq_len, head_dim}, options);\n\n    int threads = 256;\n    int blocks = (total_input_elements + threads - 1) / threads;\n    if (blocks > 65535) blocks = 65535;\n\n    fused_cos_sin_kernel<<<blocks, threads>>>(\n        freqs.data_ptr<float>(),\n        reinterpret_cast<__nv_bfloat16*>(cos_out.data_ptr<at::BFloat16>()),\n        reinterpret_cast<__nv_bfloat16*>(sin_out.data_ptr<at::BFloat16>()),\n        attention_scaling,\n        total_input_elements,\n        half_head_dim\n    );\n\n    return std::make_tuple(cos_out, sin_out);\n}\n\nPYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {\n    m.def(\"run\", &run);\n}"
+    }
+  ]
+}

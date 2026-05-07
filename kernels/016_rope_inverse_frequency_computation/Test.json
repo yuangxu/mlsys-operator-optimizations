@@ -1,0 +1,33 @@
+{
+  "name": "016_rope_inverse_frequency_computation_cuda",
+  "definition": "016_rope_inverse_frequency_computation",
+  "author": "itwaix",
+  "spec": {
+    "languages": [
+      "cuda_cpp"
+    ],
+    "target_hardware": [
+      "B200"
+    ],
+    "entry_point": "kernel.cu::run",
+    "destination_passing_style": false,
+    "dependencies": [],
+    "compile_options": {
+      "cuda_cflags": [
+        "-O3",
+        "--use_fast_math",
+        "-std=c++17",
+        "-arch=sm_100"
+      ],
+      "ld_flags": [
+        "-lcuda"
+      ]
+    }
+  },
+  "sources": [
+    {
+      "path": "kernel.cu",
+      "content": "#include <torch/extension.h>\n#include <cuda_runtime.h>\n\n__global__ void rope_inv_freq_kernel(float rope_theta, float* __restrict__ inv_freq) {\n    int tid = threadIdx.x;\n    if (tid < 64) {\n        float exponent = static_cast<float>(tid * 2) / 128.0f;\n        inv_freq[tid] = 1.0f / powf(rope_theta, exponent);\n    }\n}\n\ntorch::Tensor run(float rope_theta) {\n    const int half_head_dim = 64;\n\n    auto options = torch::TensorOptions()\n        .dtype(torch::kFloat32)\n        .device(torch::kCUDA);\n    \n    torch::Tensor inv_freq = torch::empty({half_head_dim}, options);\n\n    rope_inv_freq_kernel<<<1, half_head_dim>>>(rope_theta, inv_freq.data_ptr<float>());\n\n    return inv_freq;\n}\n\nPYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {\n    m.def(\"run\", &run);\n}"
+    }
+  ]
+}

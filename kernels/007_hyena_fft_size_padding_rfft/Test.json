@@ -1,0 +1,9 @@
+{
+  "operator": "007_hyena_fft_size_padding_rfft",
+  "cases": [
+    {
+      "note": "placeholder",
+      "dtype": "float16"
+    }
+  ]
+}

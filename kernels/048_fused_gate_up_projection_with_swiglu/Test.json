@@ -1,0 +1,33 @@
+{
+  "name": "048_fused_gate_up_projection_with_swiglu_cuda",
+  "definition": "048_fused_gate_up_projection_with_swiglu",
+  "author": "itwaix",
+  "spec": {
+    "languages": [
+      "cuda_cpp"
+    ],
+    "target_hardware": [
+      "B200"
+    ],
+    "entry_point": "kernel.cu::run",
+    "destination_passing_style": false,
+    "dependencies": [],
+    "compile_options": {
+      "cuda_cflags": [
+        "-O3",
+        "--use_fast_math",
+        "-std=c++17",
+        "-arch=sm_100"
+      ],
+      "ld_flags": [
+        "-lcuda"
+      ]
+    }
+  },
+  "sources": [
+    {
+      "path": "kernel.cu",
+      "content": "#include <torch/extension.h>\n#include <cuda.h>\n#include <cuda_runtime.h>\n#include <cuda_bf16.h>\n#include <math.h>\n\n// Fused Element-wise Kernel: \n// Calculates GELU_tanh(gate) * up and stores the result IN-PLACE back into 'up_out' tensor.\n// Uses float4 to load/store 8 bfloat16 elements at a time to maximize memory bandwidth.\n__global__ void fused_gelu_mul_float4_kernel(const float4* __restrict__ gate, float4* __restrict__ up_out, int total_vecs) {\n    int idx = blockIdx.x * blockDim.x + threadIdx.x;\n    if (idx < total_vecs) {\n        // Vectorized load: 8 bfloat16 elements (128 bits)\n        float4 g_vec = gate[idx];\n        float4 u_vec = up_out[idx];\n\n        __nv_bfloat162* g_half2 = reinterpret_cast<__nv_bfloat162*>(&g_vec);\n        __nv_bfloat162* u_half2 = reinterpret_cast<__nv_bfloat162*>(&u_vec);\n\n        float4 out_vec;\n        __nv_bfloat162* out_half2 = reinterpret_cast<__nv_bfloat162*>(&out_vec);\n\n        // Math constants for GELU-tanh approximation\n        const float c1 = 0.7978845608028654f; // sqrt(2/pi)\n        const float c2 = 0.044715f;\n\n        #pragma unroll\n        for (int i = 0; i < 4; i++) {\n            // Unpack 2 bfloat16 elements to 2 float32 elements\n            float2 g_f2 = __bfloat1622float2(g_half2[i]);\n            float2 u_f2 = __bfloat1622float2(u_half2[i]);\n\n            float g_x = g_f2.x;\n            float g_y = g_f2.y;\n\n            // Calculate inner part of tanh\n            float inner_x = c1 * (g_x + c2 * g_x * g_x * g_x);\n            float inner_y = c1 * (g_y + c2 * g_y * g_y * g_y);\n\n            // Calculate GELU activated gate\n            float act_x = 0.5f * g_x * (1.0f + tanhf(inner_x));\n            float act_y = 0.5f * g_y * (1.0f + tanhf(inner_y));\n\n            // Element-wise multiplication with up_projection\n            float out_x = act_x * u_f2.x;\n            float out_y = act_y * u_f2.y;\n\n            // Pack back to bfloat162\n            out_half2[i] = __floats2bfloat162_rn(out_x, out_y);\n        }\n\n        // Vectorized store: overwrite the up_out memory in-place\n        up_out[idx] = out_vec;\n    }\n}\n\ntorch::Tensor run(\n    torch::Tensor x, \n    torch::Tensor gate_proj, \n    torch::Tensor up_proj\n) {\n    // 1. Leverage highly optimized cuBLAS / ATen linear operations for the heavy lifting (GEMM).\n    auto gate_out = at::linear(x, gate_proj);\n    auto up_out = at::linear(x, up_proj); // We will mutate this tensor in-place to save memory.\n\n    int batch_size = x.size(0);\n    int seq_len = x.size(1);\n    int intermediate_size = gate_proj.size(0); // 24576\n\n    int total_elements = batch_size * seq_len * intermediate_size;\n    \n    // 1 float4 holds 8 bfloat16 elements.\n    // Since intermediate_size is 24576 (a multiple of 8), memory is perfectly aligned.\n    int total_vecs = total_elements / 8; \n\n    int threads = 256;\n    int blocks = (total_vecs + threads - 1) / threads;\n\n    // 2. Launch the custom fused kernel for GELU and Mul\n    fused_gelu_mul_float4_kernel<<<blocks, threads>>>(\n        reinterpret_cast<const float4*>(gate_out.data_ptr<at::BFloat16>()),\n        reinterpret_cast<float4*>(up_out.data_ptr<at::BFloat16>()),\n        total_vecs\n    );\n\n    return up_out;\n}\n\nPYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {\n    m.def(\"run\", &run, \"Fused Gate and Up Projection with SwiGLU\");\n}\n"
+    }
+  ]
+}

@@ -1,0 +1,33 @@
+{
+  "name": "037_flux_feedforward_gelu_approximate_cuda",
+  "definition": "037_flux_feedforward_gelu_approximate",
+  "author": "itwaix",
+  "spec": {
+    "languages": [
+      "cuda_cpp"
+    ],
+    "target_hardware": [
+      "B200"
+    ],
+    "entry_point": "kernel.cu::run",
+    "destination_passing_style": false,
+    "dependencies": [],
+    "compile_options": {
+      "cuda_cflags": [
+        "-O3",
+        "--use_fast_math",
+        "-std=c++17",
+        "-arch=sm_100"
+      ],
+      "ld_flags": [
+        "-lcuda"
+      ]
+    }
+  },
+  "sources": [
+    {
+      "path": "kernel.cu",
+      "content": "#include <torch/extension.h>\n#include <cuda.h>\n#include <cuda_runtime.h>\n#include <math.h>\n\n__global__ void fused_bias_gelu_float4_kernel(float4* __restrict__ out, const float4* __restrict__ bias, int total_vecs, int N_vecs) {\n    int idx = blockIdx.x * blockDim.x + threadIdx.x;\n    if (idx < total_vecs) {\n        int col_vec = idx % N_vecs;\n        \n        float4 v = out[idx];\n        float4 b = bias[col_vec];\n\n        float v0 = v.x + b.x;\n        float v1 = v.y + b.y;\n        float v2 = v.z + b.z;\n        float v3 = v.w + b.w;\n\n        const float c1 = 0.7978845608028654f;\n        const float c2 = 0.044715f;\n\n        float inner0 = c1 * (v0 + c2 * v0 * v0 * v0);\n        float inner1 = c1 * (v1 + c2 * v1 * v1 * v1);\n        float inner2 = c1 * (v2 + c2 * v2 * v2 * v2);\n        float inner3 = c1 * (v3 + c2 * v3 * v3 * v3);\n\n        v.x = 0.5f * v0 * (1.0f + tanhf(inner0));\n        v.y = 0.5f * v1 * (1.0f + tanhf(inner1));\n        v.z = 0.5f * v2 * (1.0f + tanhf(inner2));\n        v.w = 0.5f * v3 * (1.0f + tanhf(inner3));\n\n        out[idx] = v;\n    }\n}\n\ntorch::Tensor run(\n    torch::Tensor hidden_states,\n    torch::Tensor fc1_weight,\n    torch::Tensor fc1_bias,\n    torch::Tensor fc2_weight,\n    torch::Tensor fc2_bias) {\n    \n    auto x1 = at::linear(hidden_states, fc1_weight);\n\n    int batch_size = hidden_states.size(0);\n    int seq_len = hidden_states.size(1);\n    int mlp_hidden_dim = fc1_weight.size(0);\n\n    int M = batch_size * seq_len;\n    int N_vecs = mlp_hidden_dim / 4;\n    int total_vecs = M * N_vecs;\n\n    int threads = 256;\n    int blocks = (total_vecs + threads - 1) / threads;\n\n    fused_bias_gelu_float4_kernel<<<blocks, threads>>>(\n        reinterpret_cast<float4*>(x1.data_ptr<float>()),\n        reinterpret_cast<const float4*>(fc1_bias.data_ptr<float>()),\n        total_vecs, N_vecs\n    );\n\n    auto output = at::linear(x1, fc2_weight, fc2_bias);\n\n    return output;\n}\n\nPYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {\n    m.def(\"run\", &run);\n}"
+    }
+  ]
+}

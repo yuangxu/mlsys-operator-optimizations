@@ -1,0 +1,9 @@
+{
+  "operator": "006_hyena_depthwise_conv1d_split_gate",
+  "cases": [
+    {
+      "note": "placeholder",
+      "dtype": "float16"
+    }
+  ]
+}

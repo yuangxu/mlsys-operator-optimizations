@@ -1,0 +1,10 @@
+{
+  "operator": "014_rotary_embedding_with_attention_scaling_backward",
+  "tags": ["rope", "L1", "Qwen3-4B-Instruct-2507"],
+  "cases": [
+    {
+      "note": "placeholder",
+      "dtype": "float16"
+    }
+  ]
+}
